@@ -22,4 +22,5 @@ class RSSAdapter(SourceAdapter):
         for e in feed.entries[:150]:
             summary = html_to_text(e.get("summary", "") or "", source.url)[:800]
             lines.append(f"## {e.get('title', '')}\nlink: {e.get('link', '')}\npublished: {e.get('published', '')}\n{summary}")
-        return extract_events(ctx.llm, ctx.cfg, "\n\n".join(lines), source.url, now(ctx.tz), db=ctx.db)
+        return extract_events(ctx.llm, ctx.cfg, "\n\n".join(lines), source.url, now(ctx.tz), db=ctx.db,
+                              until=ctx.window_end)

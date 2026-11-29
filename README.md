@@ -211,7 +211,7 @@ container user: `sudo chown 1000 config.yaml`. If it isn't writable, the Setting
 - `profile.min_score`: threshold for picks, email and the calendar feed.
 - `search`: `horizon_days`, `max_distance_miles`, `max_drive_minutes`, `max_price`, `include_online`.
 - `llm.claude.model`: defaults to `claude-opus-5-5` with low effort for extraction and scoring, high for discovery.
-  `claude-sonnet-5-5` and `claude-haiku-5-5` cost less; compare their scores on your listings before switching.
+  `model_extract` and `model_score` set a cheaper model for reading pages and scoring (see Cost below).
   The Runs page shows each run's tokens by task (reading pages, scoring, finding sources).
 - `llm.max_scored_per_run`: cost guard. The soonest events are scored first; the rest wait for the next run.
 - `sources`: seed list. The kind can be `auto`, which detects iCal / RSS / Localist / JSON-LD / LLM automatically.
@@ -225,12 +225,24 @@ docker compose exec eventscout eventscout sources check all      # dry-run every
 
 ## Cost (Claude)
 
-The first run scores every upcoming listing in the window, roughly 1.5–2k unique listings with the default Boston
-seeds. The run history page shows exact token counts per run. After that, daily runs only score new listings
-(typically a few hundred). LLM page extraction only happens for sources without structured data, and is cached by
-content hash, so unchanged pages cost nothing. New 👍/👎 feedback shapes how new listings are scored. Run
-`eventscout rescore` to re-rank everything already stored.
-Levers: `llm.claude.model`, `search.horizon_days`, `llm.max_scored_per_run`, disabling high-volume sources you don't care
+The Runs page shows each run's tokens by task, and each source's line in the log shows how many of its page sections
+the LLM had to read. Prices differ by model, and output costs about 5x input.
+
+- **Reading pages** (only for sources without structured data). Pages are read in small sections and each section's
+  result is cached, so a later run only pays for the sections that changed. Sections dated past the search window wait
+  until they're near. Sections that don't state their dates (e.g. "Tonight, 8pm") are read again every day, and dated
+  ones that mention a regular night ("Every Tuesday") every week, so a cached reading never puts an event on the wrong day.
+- **Filling in details** looks up missing times and prices on top events' own pages: one short call per page, cached.
+- **Scoring**: the first run scores every upcoming listing in the window (roughly 1.5-2k with the default Boston seeds);
+  later runs only score new ones. New 👍/👎 feedback shapes how new listings are scored. Run `eventscout rescore` to
+  re-rank everything already stored.
+- **Finding sources** runs weekly by default (`discovery.schedule`) and is a large share of that day's cost. Sites it
+  turns down aren't tried again for 60 days.
+
+`llm.claude.model_extract` and `llm.claude.model_score` use a cheaper model for reading pages and for scoring. Keep
+`llm.claude.model` on Opus or Sonnet: finding sources uses a web search tool that Haiku doesn't have.
+
+Other levers: `discovery.schedule`, `search.horizon_days`, `llm.max_scored_per_run`, disabling high-volume sources you don't care
 about (e.g. university calendars), and `profile.exclude_keywords`.
 
 ## CLI

@@ -16,25 +16,27 @@ class LLMError(Exception):
     pass
 
 
-_COUNTERS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "web_searches")
+_COUNTERS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "web_searches")
 
 
 @dataclass
 class Usage:
-    """Running token counts, in total and per task (extract, score, discover, ...)."""
+    """Running token counts, in total and per task (extract, enrich, score, discover, ...)."""
 
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
     web_searches: int = 0
     by_task: dict[str, dict[str, int]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def add(self, *, task: str = "other", inp: int = 0, out: int = 0, cache_read: int = 0, searches: int = 0) -> None:
+    def add(self, *, task: str = "other", inp: int = 0, out: int = 0, cache_read: int = 0,
+            cache_write: int = 0, searches: int = 0) -> None:
         with self._lock:
             row = self.by_task.setdefault(task, dict.fromkeys(_COUNTERS, 0))
-            for name, n in zip(_COUNTERS, (1, inp, out, cache_read, searches)):
+            for name, n in zip(_COUNTERS, (1, inp, out, cache_read, cache_write, searches)):
                 setattr(self, name, getattr(self, name) + n)
                 row[name] += n
 
@@ -64,7 +66,7 @@ class LLM(ABC):
 
     @abstractmethod
     def json(self, *, system: str, user: str, schema: dict, task: str) -> dict:
-        """Return a JSON object matching `schema`. `task` (extract|score|discover) tunes effort and labels
+        """Return a JSON object matching `schema`. `task` (extract|enrich|score|discover) tunes effort and labels
         the token counts."""
 
     def research(self, *, system: str, user: str) -> str:

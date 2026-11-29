@@ -99,6 +99,10 @@ class Profile(BaseModel):
 
 class ClaudeConfig(BaseModel):
     model: str = "claude-opus-5-5"
+    # Cheaper models for the high-volume work; unset = use `model`. Keep `model` on Opus or Sonnet: finding new sources
+    # uses a web search tool that Haiku doesn't have.
+    model_extract: str | None = None  # reading pages
+    model_score: str | None = None    # scoring events
     effort_extract: str = "low"
     effort_score: str = "low"
     effort_discover: str = "high"
@@ -143,7 +147,7 @@ class FetchConfig(BaseModel):
     respect_robots: bool = True
     timeout_seconds: float = 30
     per_domain_delay_seconds: float = 1.5
-    max_llm_chunks_per_page: int = 4
+    max_llm_chunks_per_page: int = 4  # LLM calls per page and run; the rest of a huge page is read on the next run
     concurrency: int = 6
     # Optional headless browser (browserless/chromium) for JS-rendered pages: sources with render: true.
     browserless_url: str | None = None

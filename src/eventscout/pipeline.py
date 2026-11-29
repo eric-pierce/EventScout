@@ -20,10 +20,10 @@ from eventscout.geo import Geo
 from eventscout.http import BlockedError, Fetcher, FetchError
 from eventscout.images import find_image
 from eventscout.llm import LLM, LLMError, llm_model_name, make_llm, usage_delta
-from eventscout.models import Event, Source
+from eventscout.models import Event, RawEvent, Source
 from eventscout.sources import ADAPTERS, Context
-from eventscout.sources.jsonld import parse_jsonld_events
-from eventscout.tasks import extract_events, html_to_text, score_events, score_key
+from eventscout.sources.jsonld import page_urls, parse_jsonld_events
+from eventscout.tasks import html_to_text, read_details, reads, score_events, score_key
 
 log = logging.getLogger("eventscout")
 
@@ -74,7 +74,14 @@ class PipelineSteps:
             src = src.model_copy(update={"url": resolved})
         return src
 
-    def _fetch_one(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | None]:
+    def _fetch_one(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | None, str]:
+        """(source, events in the window, error, note on how much of it the LLM had to read)"""
+        reads.seen = reads.sent = 0
+        src, events, err = self._fetch_source(src, ctx, rl)
+        note = f" (LLM read {reads.sent} of {reads.seen} page sections)" if reads.seen else ""
+        return src, events, err, note
+
+    def _fetch_source(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | None]:
         try:
             src = self._resolve_auto(src, ctx, rl)
             adapter = ADAPTERS.get(src.kind)
@@ -103,7 +110,7 @@ class PipelineSteps:
         with ThreadPoolExecutor(max_workers=self.cfg.fetch.concurrency) as pool:
             futures = [pool.submit(self._fetch_one, s, ctx, rl) for s in sources]
             for fut in as_completed(futures):
-                src, events, err = fut.result()
+                src, events, err, note = fut.result()
                 if err:
                     failures += 1
                     rl(f"  ✗ {src.name}: {err}", logging.WARNING)
@@ -113,7 +120,7 @@ class PipelineSteps:
                     new_ids.add(self.db.upsert_event(ev, src, trip_id=self.trip_id))
                 total += len(events)
                 record(src, len(events), None)
-                rl(f"  ✓ {src.name}: {len(events)} events")
+                rl(f"  ✓ {src.name}: {len(events)} events{note}")
         return {"sources": len(sources), "failed": failures, "events_seen": total, "unique_events": len(new_ids)}
 
     # ----------------------------------------------------------------- locate
@@ -231,38 +238,66 @@ class PipelineSteps:
             (self.cfg.profile.min_score,),
         )
         cands.sort(key=lambda e: -(e.score or 0))
-        done = 0
-        for ev in cands[:limit]:
-            fields: dict = {"enriched": True}
+        cands = cands[:limit]
+        by_url: dict[str, list[Event]] = {}
+        for ev in cands:  # several dates of one show often share a page; fetch and read it once
+            by_url.setdefault(ev.url, []).append(ev)
+        # An event without a page of its own links to the listing it was found on. That page has been read already.
+        listings = {u.rstrip("/") for src in self.db.list_sources() for u in page_urls(src)}
+        listings |= {src.url.rstrip("/") for src in self._extra_listings()}
+        done = pages_read = 0
+        for url, evs in by_url.items():
+            updates: dict[int, dict] = {ev.id: {"enriched": True} for ev in evs}
             try:
-                res = ctx.fetcher.get(ev.url)
-                if ev.image_url is None and res.is_html and (img := find_image(res.text, res.url)):
-                    fields["image_url"] = img
-                fields["image_checked"] = True
-                found = parse_jsonld_events(res.text, res.url, ctx.tz)
-                if not found and res.is_html:
-                    text = html_to_text(res.text, res.url)[: self.cfg.llm.extract_chunk_chars]
-                    found = extract_events(self.llm, self.cfg, text, res.url, now(self.tz))
-                best = max(found, key=lambda f: fuzz.token_set_ratio(f.title.lower(), ev.title.lower()), default=None)
-                if best and fuzz.token_set_ratio(best.title.lower(), ev.title.lower()) >= 70 and best.start.date() == ev.start.date():
-                    if not ev.time_known and best.time_known:
-                        fields.update(start=best.start, time_known=True, all_day=False)
-                    if best.end and not ev.end:
-                        fields["end"] = best.end
-                    for f in ("price_min", "price_max", "is_free", "cost_text", "address", "venue_name"):
-                        if getattr(ev, f) is None and getattr(best, f) is not None:
-                            fields[f] = getattr(best, f)
-                    if len(best.description) > len(ev.description):
-                        fields["description"] = best.description
-                    done += 1
+                if url.rstrip("/") not in listings:
+                    res = ctx.fetcher.get(url)
+                    img = find_image(res.text, res.url) if res.is_html else None
+                    found = parse_jsonld_events(res.text, res.url, ctx.tz)
+                    details: dict[int, RawEvent] = {}
+                    if not found and res.is_html:
+                        details = read_details(self.llm, self.cfg, evs, html_to_text(res.text, res.url), res.url,
+                                               now(self.tz), db=self.db)
+                        pages_read += 1
+                    for ev in evs:
+                        fields = updates[ev.id]
+                        if ev.image_url is None and img:
+                            fields["image_url"] = img
+                        fields["image_checked"] = True
+                        best = details.get(ev.id) or max(
+                            found, key=lambda f: fuzz.token_set_ratio(f.title.lower(), ev.title.lower()), default=None)
+                        if self._fill_gaps(ev, best, fields):
+                            done += 1
             except (FetchError, LLMError) as exc:
-                log.info("enrich %s failed: %s", ev.url, exc)
+                log.info("enrich %s failed: %s", url, exc)
             except Exception as exc:  # noqa: BLE001 - a malformed third-party page must not sink the run
-                log.warning("enrich %s failed unexpectedly: %s: %s", ev.url, type(exc).__name__, exc)
-            self.db.update_event(ev.id, **fields)
+                log.warning("enrich %s failed unexpectedly: %s: %s", url, type(exc).__name__, exc)
+            for ev in evs:
+                self.db.update_event(ev.id, **updates[ev.id])
         if cands:
-            rl(f"enriched {done}/{min(limit, len(cands))} top events from detail pages")
+            rl(f"enriched {done}/{len(cands)} top events from detail pages ({pages_read} pages read by the LLM)")
         return {"enriched": done}
+
+    def _extra_listings(self) -> list[Source]:
+        """Listing pages this pipeline reads that aren't in the sources table (see TripBuild)."""
+        return []
+
+    @staticmethod
+    def _fill_gaps(ev: Event, best: RawEvent | None, fields: dict) -> bool:
+        """Add what `best` (the event as its own page has it) knows and `ev` lacks. False if it's a different event."""
+        if best is None or best.start.date() != ev.start.date():
+            return False
+        if fuzz.token_set_ratio(best.title.lower(), ev.title.lower()) < 70:
+            return False
+        if not ev.time_known and best.time_known:
+            fields.update(start=best.start, time_known=True, all_day=False)
+        if best.end and not ev.end:
+            fields["end"] = best.end
+        for f in ("price_min", "price_max", "is_free", "cost_text", "address", "venue_name"):
+            if getattr(ev, f) is None and getattr(best, f) is not None:
+                fields[f] = getattr(best, f)
+        if len(best.description) > len(ev.description):
+            fields["description"] = best.description
+        return True
 
     # ----------------------------------------------------------------- images
     def _images(self, ctx: Context, rl: RunLog) -> dict:

@@ -185,10 +185,14 @@ class TripBuild(PipelineSteps):
         self.trip_id = trip.id
         self.tz = ZoneInfo(trip.timezone)
         self._llm_provider = llm_provider
+        self.sources: list[Source] = []  # what this build reads, once known
 
     @property
     def llm(self) -> LLM:
         return self._llm_provider()
+
+    def _extra_listings(self) -> list[Source]:
+        return self.sources
 
 
 class _TripLog(RunLog):
@@ -252,6 +256,7 @@ def build_trip(svc, trip_id: int) -> dict:
                 entry.update(origin="built-in", builtin=builtin_of.get(src.id))
             source_log.append(entry)
 
+        steps.sources = sources
         stats["fetch"] = steps._fetch_all(ctx, rl, sources=sources, record=record)
 
         if trip.discover and svc.cfg.discovery.enabled:

@@ -4,7 +4,8 @@ from datetime import datetime
 from eventscout.sources.bostonshows import parse_bostonshows
 from eventscout.sources.ical import parse_ics
 from eventscout.sources.jsonld import parse_jsonld_events
-from eventscout.tasks import chunk_text, html_to_text
+from eventscout.pagetext import MAX_SECTION, split_sections
+from eventscout.tasks import html_to_text
 
 from conftest import TZ
 
@@ -101,8 +102,9 @@ def test_bostonshows(ctx):
 def test_html_to_text_keeps_links_and_chunks():
     text = html_to_text('<nav>menu</nav><div><a href="/e/5">Show</a> Oct 3</div><script>x()</script>', "https://s.example/list")
     assert "Show <https://s.example/e/5>" in text and "menu" not in text and "x()" not in text
-    chunks = chunk_text("line\n" * 3000, 1000)
-    assert all(len(c) <= 1000 for c in chunks) and "".join(chunks) == "line\n" * 3000
+    sections = split_sections("line\n" * 3000 + "x" * 20000)
+    assert all(len(s.text) <= MAX_SECTION + 1 for s in sections)
+    assert "\n".join(s.text for s in sections).replace("\n", "") == "line" * 3000 + "x" * 20000
 
 
 def test_attach_event_links_fixes_listing_and_madeup_urls():

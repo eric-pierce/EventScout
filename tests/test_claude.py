@@ -74,7 +74,8 @@ def test_json_request_shape(mock_api):
     assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert llm.usage.input_tokens == 50 and llm.usage.output_tokens == 20
     assert llm.usage.as_dict()["by_task"] == {"score": {"calls": 1, "input_tokens": 50, "output_tokens": 20,
-                                                        "cache_read_tokens": 0, "web_searches": 0}}
+                                                        "cache_read_tokens": 0, "cache_write_tokens": 0,
+                                                        "web_searches": 0}}
 
 
 def test_truncated_output_raises(mock_api):
@@ -114,3 +115,17 @@ def test_ollama_request_shape():
     assert seen["url"] == "http://ollama:11434/api/chat"
     assert seen["body"]["format"] == schema and seen["body"]["stream"] is False and seen["body"]["model"] == "qwen3:14b"
     assert llm.usage.input_tokens == 12
+
+
+def test_per_task_models(mock_api):
+    captured, reply = mock_api
+    reply["text"] = '{"events": []}'
+    llm = ClaudeLLM(ClaudeConfig(model_extract="claude-haiku-5-5"), Home())
+    sent = {}
+    for task in ("extract", "enrich", "score", "discover"):
+        llm.json(system="s", user="u", schema={"type": "object"}, task=task)
+        sent[task] = captured["body"]
+    assert {t: b["model"] for t, b in sent.items()} == {
+        "extract": "claude-haiku-5-5", "enrich": "claude-haiku-5-5", "score": "claude-opus-5-5", "discover": "claude-opus-5-5"}
+    assert "fallbacks" not in sent["extract"] and sent["score"]["fallbacks"] == "default"  # Haiku has none
+    assert sent["enrich"]["output_config"]["effort"] == "low"

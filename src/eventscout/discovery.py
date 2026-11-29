@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from datetime import date, timedelta
 from urllib.parse import urlparse
 
 import httpx
@@ -71,9 +73,10 @@ class FoundSource:
 
 
 def find_sources(llm: LLM, ctx: Context, known: set[str], log_lines: list[str], *,
-                 focus: str | None = None) -> tuple[list[FoundSource], dict]:
+                 focus: str | None = None, turned_down: set[str] | None = None) -> tuple[list[FoundSource], dict]:
     """Search for event-listing pages (Claude web search or SearXNG), shortlist them with the LLM, and keep those
-    that actually yield enough events in the window. Nothing is stored. `focus` adds context such as trip dates."""
+    that actually yield enough events in the window. Nothing is stored. `focus` adds context such as trip dates.
+    Domains whose page was read but had too few events are added to `turned_down`."""
     cfg = ctx.cfg
     backend = cfg.discovery.search_backend
     if backend == "auto":
@@ -104,6 +107,8 @@ def find_sources(llm: LLM, ctx: Context, known: set[str], log_lines: list[str], 
             continue
         if len(events) < cfg.discovery.min_events_to_accept:
             rejected += 1
+            if turned_down is not None:
+                turned_down.add(dom)
             log_lines.append(f"discovery: rejected {url}: only {len(events)} events in the window")
             continue
         known.add(dom)
@@ -112,12 +117,25 @@ def find_sources(llm: LLM, ctx: Context, known: set[str], log_lines: list[str], 
     return found, {"candidates": len(candidates), "found": len(found), "rejected": rejected}
 
 
+REJECTED_KEY, REJECTED_DAYS = "discovery_rejected", 60
+
+
+def _recent_rejects(db: Database) -> dict[str, str]:
+    """Sites turned down lately (domain -> date), so they aren't found, read and turned down again every week."""
+    rejected = json.loads(db.get_kv(REJECTED_KEY) or "{}")
+    cutoff = (date.today() - timedelta(days=REJECTED_DAYS)).isoformat()
+    return {dom: day for dom, day in rejected.items() if day >= cutoff}
+
+
 def discover_sources(db: Database, llm: LLM, ctx: Context, log_lines: list[str]) -> dict:
     """Home discovery: add validated finds as trial sources (promoted or retired by later runs)."""
-    found, stats = find_sources(llm, ctx, db.known_domains(), log_lines)
+    rejects = _recent_rejects(db)
+    turned_down: set[str] = set()
+    found, stats = find_sources(llm, ctx, db.known_domains() | set(rejects), log_lines, turned_down=turned_down)
     added = 0
     for f in found:
         sid = db.add_source(f.name, f.det.url, f.det.kind, status="trial", origin="discovered",
                             notes=f"{f.why} [{f.det.note}; {len(f.events)} events at discovery]")
         added += bool(sid)
+    db.set_kv(REJECTED_KEY, json.dumps(rejects | dict.fromkeys(turned_down, date.today().isoformat())))
     return {"candidates": stats["candidates"], "added": added, "rejected": stats["rejected"]}

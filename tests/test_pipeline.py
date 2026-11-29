@@ -449,3 +449,8 @@ def test_picks_filters_apply_before_the_cap(cfg, fake_adapter):
     svc.run()
     html = TestClient(create_app(svc)).get("/?view=picks&before=12:00").text
     assert "Comedy Brunch" in html
+    # Runs from before cache writes were counted still show.
+    run = svc.db.start_run("run")
+    svc.db.finish_run(run, "ok", {"llm": {"provider": "claude", "calls": 1, "input_tokens": 5, "output_tokens": 2, "by_task": {
+        "score": {"calls": 1, "input_tokens": 5, "output_tokens": 2, "cache_read_tokens": 3, "web_searches": 0}}}}, "log")
+    assert TestClient(create_app(svc)).get("/runs").status_code == 200

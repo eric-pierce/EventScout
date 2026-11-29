@@ -25,6 +25,7 @@ class FakeLLM(LLM):
     def __init__(self, extract_events: list[dict] | None = None):
         super().__init__()
         self.extract_events = extract_events or []
+        self.details: list[dict] = []
         self.calls: list[str] = []
         self.systems: list[str] = []
 
@@ -49,6 +50,8 @@ class FakeLLM(LLM):
             return {"results": results}
         if task == "extract":
             return {"events": self.extract_events}
+        if task == "enrich":
+            return {"results": self.details}
         return {"candidates": []}
 
 

@@ -98,4 +98,5 @@ class WebPageAdapter(SourceAdapter):
         if len(text) < 200:
             ctx.log.warning("%s: page has almost no text (JS-rendered? try options.render with browserless)", res.url)
             return []
-        return extract_events(ctx.llm, ctx.cfg, text, res.url, now(ctx.tz), db=ctx.db)
+        return extract_events(ctx.llm, ctx.cfg, text, res.url, now(ctx.tz), db=ctx.db,
+                              until=ctx.window_end)

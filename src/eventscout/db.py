@@ -566,7 +566,10 @@ class Database:
     # ---------------------------------------------------- extraction cache
     def get_extraction(self, key: str) -> list[dict] | None:
         with self.conn() as c:
-            row = c.execute("SELECT events FROM extraction_cache WHERE key = %s", (key,)).fetchone()
+            row = c.execute("SELECT events, created_at < now() - interval '1 day' AS stale FROM extraction_cache "
+                            "WHERE key = %s", (key,)).fetchone()
+            if row and row["stale"]:  # still in use, so it shouldn't be pruned
+                c.execute("UPDATE extraction_cache SET created_at = now() WHERE key = %s", (key,))
         return row["events"] if row else None
 
     def put_extraction(self, key: str, events: list[dict]) -> None:

@@ -6,8 +6,10 @@ import hashlib
 import json
 import logging
 import re
+import threading
 from datetime import datetime
 from typing import NamedTuple
+from urllib.parse import unquote_plus
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
@@ -18,6 +20,7 @@ from eventscout.dates import parse_when
 from eventscout.db import normalize_title
 from eventscout.llm import LLM
 from eventscout.models import Event, RawEvent
+from eventscout.pagetext import Section, resolve_link, shorten_links, split_sections
 from eventscout.urls import safe_urljoin
 
 log = logging.getLogger(__name__)
@@ -31,6 +34,24 @@ def _nullable(t: str) -> dict:
 # HTML -> text (keeping link targets so the LLM can attribute event URLs)
 # ---------------------------------------------------------------------------
 
+# Links that say nothing about the event: "add to my calendar", share buttons, obfuscated email addresses (Cloudflare's
+# are different on every page load, so they'd also make an unchanged page look new).
+_NOISE_LINK = re.compile(
+    r"/cdn-cgi/l/email-protection|calendar\.google\.com/calendar|google\.com/calendar/(?:event|render)"
+    r"|outlook\.(?:live|office)\.com/|calendar\.yahoo\.com|addtocalendar|[?&](?:format|outlook-)?ical=|[?&]format=ical"
+    r"|\.ics(?:$|\?)|facebook\.com/share|twitter\.com/(?:share|intent)|x\.com/intent|linkedin\.com/share|pinterest\.com/pin/",
+    re.I)
+_MAP_LINK = re.compile(r"https?://(?:maps\.google\.com|(?:www\.)?google\.com/maps)[^?]*\?(?:.*&)?(?:q|query|daddr)=([^&#]+)", re.I)
+
+
+def _link_text(label: str, href: str) -> str:
+    if _NOISE_LINK.search(href):
+        return "" if "email-protection" in href else label
+    if m := _MAP_LINK.match(href):  # the address is often only in the map link, so keep that and drop the rest
+        return f"{label} {unquote_plus(m.group(1))}"
+    return f"{label} <{href}>"
+
+
 def html_to_text(html: str, base_url: str) -> str:
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["script", "style", "noscript", "svg", "iframe", "form", "header", "footer", "nav"]):
@@ -39,28 +60,13 @@ def html_to_text(html: str, base_url: str) -> str:
         href = safe_urljoin(base_url, a["href"])  # None for malformed links like "http://[broken"
         label = a.get_text(" ", strip=True)
         if label and href and href.startswith("http"):
-            a.replace_with(f"{label} <{href}>")
+            a.replace_with(_link_text(label, href))
     for br in soup.find_all(["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "article", "section"]):
         br.insert_after("\n")
     text = soup.get_text(" ")
     text = re.sub(r"[ \t\xa0]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n", text)
     return text.strip()
-
-
-def chunk_text(text: str, size: int) -> list[str]:
-    if len(text) <= size:
-        return [text]
-    chunks, start = [], 0
-    while start < len(text):
-        end = min(len(text), start + size)
-        if end < len(text):
-            nl = text.rfind("\n", start + size // 2, end)
-            if nl > 0:
-                end = nl
-        chunks.append(text[start:end])
-        start = end
-    return chunks
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +81,7 @@ EXTRACT_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "section": {"type": "integer", "description": "number of the section holding the event's title"},
                     "title": {"type": "string"},
                     "start": {"type": "string", "description": "ISO 8601 local datetime, or YYYY-MM-DD if no time is given"},
                     "end": _nullable("string"),
@@ -92,7 +99,7 @@ EXTRACT_SCHEMA = {
                     "online": {"type": "boolean"},
                 },
                 "required": [
-                    "title", "start", "end", "all_day", "venue_name", "address", "city", "price_min", "price_max",
+                    "section", "title", "start", "end", "all_day", "venue_name", "address", "city", "price_min", "price_max",
                     "is_free", "cost_text", "url", "description", "categories", "online",
                 ],
                 "additionalProperties": False,
@@ -111,7 +118,10 @@ Return every distinct, specific event on the page that has a date. Rules:
 - A recurring listing ("Every Tuesday") becomes one entry per concrete date shown on the page; if no concrete dates are shown, emit only the next occurrence.
 - start/end: ISO 8601 local time without offset (e.g. 2026-10-03T19:30). Use YYYY-MM-DD for start when no time is given. Infer the year from context and today's date; events are upcoming, not past.
 - Prices in the page's currency as numbers. is_free=true only when the page says free/no cover. cost_text keeps the original wording (e.g. "$15 adv / $20 door").
-- url: the link most specific to the event (links appear as "label <url>"). null if none.
+- url: the link most specific to the event, copied exactly (links appear as "label <#code>"; give "#code"). null if none.
+- The page comes in numbered sections, and some sections may be left out. Text marked (before), (after) or (date heading)
+  is only there to complete an event's details: emit an event only if its title is in a section's own text, and set
+  `section` to that section's number. An event can run on into the next section.
 - description: one or two plain sentences, at most 300 characters.
 - categories: 1-4 short lowercase genre/topic words (e.g. "jazz", "comedy", "food festival", "tech meetup").
 - online=true only for virtual-only events.
@@ -147,32 +157,169 @@ def _raw_from_llm(item: dict, tz: ZoneInfo, page_url: str) -> RawEvent | None:
     )
 
 
-def extract_events(llm: LLM, cfg: Config, text: str, page_url: str, today: datetime, db=None) -> list[RawEvent]:
-    """LLM extraction, chunked. With `db`, each chunk's result is cached by content hash, so unchanged
-    pages cost nothing on later runs."""
+class _Reads(threading.local):
+    """How many page sections the current thread saw and how many it had to send to the LLM (for the run log)."""
+
+    seen = 0
+    sent = 0
+
+
+reads = _Reads()
+
+
+def _section_prompt(section: Section, prev_included: bool, next_included: bool) -> str:
+    parts = [f"=== section {section.index + 1} ==="]
+    if section.heading and not prev_included:
+        parts.append(f"(date heading) {section.heading}")
+    if section.before and not prev_included:
+        parts.append(f"(before)\n{section.before}\n(end before)")
+    parts.append(section.text)
+    if section.after and not next_included:
+        parts.append(f"(after)\n{section.after}\n(end after)")
+    return "\n".join(parts)
+
+
+def _batches(sections: list[Section], size: int) -> list[list[Section]]:
+    out: list[list[Section]] = []
+    used = 0
+    for sec in sections:
+        if not out or used + len(sec.text) > size:
+            out.append([])
+            used = 0
+        out[-1].append(sec)
+        used += len(sec.text)
+    return out
+
+
+def _owner(item: dict, batch: list[Section]) -> Section:
+    """The section an extracted event belongs to. Trusts the model's number if it's one that was sent, otherwise
+    looks for the title."""
+    number = item.get("section")
+    for sec in batch:
+        if sec.index + 1 == number:
+            return sec
+    title = str(item.get("title") or "").lower()
+    return next((sec for sec in batch if title and title in sec.text.lower()), batch[0])
+
+
+def extract_events(llm: LLM, cfg: Config, text: str, page_url: str, today: datetime, db=None,
+                   until: datetime | None = None) -> list[RawEvent]:
+    """Read a page's events with the LLM, sending only the sections that aren't in the cache. With `until`, sections
+    whose dates are all later than that are left for a later run (their events would be dropped anyway)."""
     tz = ZoneInfo(cfg.home.timezone)
-    chunks = chunk_text(text, cfg.llm.extract_chunk_chars)
-    limit = cfg.fetch.max_llm_chunks_per_page
-    if len(chunks) > limit:
-        log.warning("%s: page text is %d chunks; extracting the first %d (raise fetch.max_llm_chunks_per_page to read more)",
-                    page_url, len(chunks), limit)
-        chunks = chunks[:limit]
-    events: list[RawEvent] = []
-    for i, chunk in enumerate(chunks, 1):
-        key = hashlib.sha1(f"{page_url}|{chunk}".encode()).hexdigest()
-        items = db.get_extraction(key) if db is not None else None
-        if items is None:
-            user = (
-                f"Today is {today:%A, %B %d, %Y}. Timezone: {cfg.home.timezone}. Region: {cfg.home.label}.\n"
-                f"Page URL: {page_url}\n(Part {i} of {len(chunks)})\n\n<page>\n{chunk}\n</page>"
-            )
-            items = llm.json(system=EXTRACT_SYSTEM, user=user, schema=EXTRACT_SCHEMA, task="extract").get("events", [])
-            if db is not None:
-                db.put_extraction(key, items)
-        chunk_events = [ev for item in items if (ev := _raw_from_llm(item, tz, page_url))]
-        attach_event_links(chunk_events, chunk, page_url)
-        events += chunk_events
+    day = today.date()
+    compact, refs = shorten_links(text)
+    sections = split_sections(compact)
+    if until is not None:
+        sections = [s for s in sections if not s.all_after(until.date(), page_url, day)]
+    keys = {s.index: s.cache_key(page_url, day) for s in sections}
+    items: dict[int, list[dict]] = {}
+    for s in sections:
+        hit = db.get_extraction(keys[s.index]) if db is not None else None
+        if hit is not None:
+            items[s.index] = hit
+    unread = [s for s in sections if s.index not in items]
+    reads.seen += len(sections)
+
+    budget, todo = cfg.fetch.max_llm_chunks_per_page, _batches(unread, cfg.llm.extract_chunk_chars)
+    if len(todo) > budget:
+        log.warning("%s: %d calls needed to read the page; reading the first %d, the rest on the next run "
+                    "(fetch.max_llm_chunks_per_page)", page_url, len(todo), budget)
+    for batch in todo[:budget]:
+        sent = {s.index for s in batch}
+        body = "\n\n".join(_section_prompt(s, s.index - 1 in sent, s.index + 1 in sent) for s in batch)
+        user = (
+            f"Today is {today:%A, %B %d, %Y}. Timezone: {cfg.home.timezone}. Region: {cfg.home.label}.\n"
+            f"Page URL: {page_url}\nPage title: {batch[0].title}\n\n<page>\n{body}\n</page>"
+        )
+        found = llm.json(system=EXTRACT_SYSTEM, user=user, schema=EXTRACT_SCHEMA, task="extract").get("events", [])
+        reads.sent += len(batch)
+        for s in batch:
+            items[s.index] = []
+        for item in found:
+            items[_owner(item, batch).index].append({**item, "url": resolve_link(item.get("url"), refs)})
+        if db is not None:
+            for s in batch:
+                db.put_extraction(keys[s.index], items[s.index])
+    events = [ev for s in sections for item in items.get(s.index, []) if (ev := _raw_from_llm(item, tz, page_url))]
+    attach_event_links(events, text, page_url)
     return events
+
+
+# ---------------------------------------------------------------------------
+# Filling gaps from an event's own page
+# ---------------------------------------------------------------------------
+
+DETAILS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "start": _nullable("string"),
+                    "end": _nullable("string"),
+                    "venue_name": _nullable("string"),
+                    "address": _nullable("string"),
+                    "price_min": _nullable("number"),
+                    "price_max": _nullable("number"),
+                    "is_free": _nullable("boolean"),
+                    "cost_text": _nullable("string"),
+                    "description": _nullable("string"),
+                },
+                "required": ["id", "start", "end", "venue_name", "address", "price_min", "price_max", "is_free",
+                             "cost_text", "description"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["results"],
+    "additionalProperties": False,
+}
+
+DETAILS_SYSTEM = """You fill in missing details about specific events from their web page.
+
+You get one or more listed events (id, title, date) and the text of the page they link to. For each listed event that the
+page describes, return its details from the page. Ignore every other event on the page (related events, sidebars). Leave an
+event out if the page isn't about it on that date.
+- start/end: ISO 8601 local time without offset (e.g. 2026-10-03T19:30). Use YYYY-MM-DD when no time is given.
+- Prices in the page's currency as numbers. is_free=true only when the page says free/no cover. cost_text keeps the
+  original wording (e.g. "$15 adv / $20 door").
+- description: one or two plain sentences, at most 300 characters.
+- Never invent details that are not on the page; use null instead."""
+
+
+def read_details(llm: LLM, cfg: Config, events: list[Event], text: str, page_url: str, today: datetime,
+                 db=None) -> dict[int, RawEvent]:
+    """Details of `events` (which all link to this page) by event id. Cached, so a page is paid for once."""
+    tz = ZoneInfo(cfg.home.timezone)
+    text = _LINK_TARGET_ANY.sub("", text)[: cfg.llm.extract_chunk_chars]  # link targets aren't needed here
+    listed = [(ev.title, ev.start.strftime("%Y-%m-%d")) for ev in events]
+    key = hashlib.sha1(json.dumps(["details-1", page_url, listed, text]).encode()).hexdigest()
+    rows = db.get_extraction(key) if db is not None else None
+    if rows is None:
+        lines = "\n".join(f"- id {i}: {title} on {date}" for i, (title, date) in enumerate(listed))
+        user = (f"Today is {today:%A, %B %d, %Y}. Timezone: {cfg.home.timezone}.\nPage URL: {page_url}\n\n"
+                f"Events:\n{lines}\n\n<page>\n{text}\n</page>")
+        rows = llm.json(system=DETAILS_SYSTEM, user=user, schema=DETAILS_SCHEMA, task="enrich").get("results", [])
+        if db is not None:
+            db.put_extraction(key, rows)
+    out: dict[int, RawEvent] = {}
+    for row in rows:
+        i = row.get("id")
+        if not isinstance(i, int) or not 0 <= i < len(events):
+            continue
+        ev = events[i]
+        # A page that gives no date of its own still describes the event it's linked from.
+        item = {**row, "title": ev.title, "start": row.get("start") or ev.start.strftime("%Y-%m-%d")}
+        if raw := _raw_from_llm(item, tz, page_url):
+            out[ev.id] = raw
+    return out
+
+
+_LINK_TARGET_ANY = re.compile(r" <https?://[^>\s]+>")
 
 
 _LINK = re.compile(r"([^\n<>]{2,200}?) <(https?://[^>\s]+)>")

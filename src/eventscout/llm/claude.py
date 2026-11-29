@@ -37,9 +37,10 @@ class ClaudeLLM(LLM):
             return LLMError("no Anthropic credentials: set ANTHROPIC_API_KEY")
         return LLMError(f"Claude error: {type(exc).__name__}: {exc}")
 
-    def _common(self, effort: str) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"model": self.cfg.model, "output_config": {"effort": effort}}
-        if self.cfg.fallbacks:
+    def _common(self, effort: str, model: str | None = None) -> dict[str, Any]:
+        model = model or self.cfg.model
+        kwargs: dict[str, Any] = {"model": model, "output_config": {"effort": effort}}
+        if self.cfg.fallbacks and "haiku" not in model:  # Haiku has no server-side fallback
             kwargs["betas"] = [_FALLBACK_BETA]
             kwargs["fallbacks"] = self.cfg.fallbacks
         return kwargs
@@ -55,6 +56,7 @@ class ClaudeLLM(LLM):
             inp=u.input_tokens or 0,
             out=u.output_tokens or 0,
             cache_read=getattr(u, "cache_read_input_tokens", 0) or 0,
+            cache_write=getattr(u, "cache_creation_input_tokens", 0) or 0,
             searches=searches,
         )
 
@@ -69,10 +71,13 @@ class ClaudeLLM(LLM):
     def json(self, *, system: str, user: str, schema: dict, task: str) -> dict:
         effort = {
             "extract": self.cfg.effort_extract,
+            "enrich": self.cfg.effort_extract,
             "score": self.cfg.effort_score,
             "discover": self.cfg.effort_discover,
         }.get(task, "medium")
-        kwargs = self._common(effort)
+        model = {"extract": self.cfg.model_extract, "enrich": self.cfg.model_extract,
+                 "score": self.cfg.model_score}.get(task)
+        kwargs = self._common(effort, model)
         kwargs["output_config"]["format"] = {"type": "json_schema", "schema": schema}
         try:
             with self.client.beta.messages.stream(
@@ -132,7 +137,7 @@ class ClaudeLLM(LLM):
                 elif block.type == "web_search_tool_result" and isinstance(block.content, list):
                     found_urls.extend(r.url for r in block.content if getattr(r, "url", None))
             if resp.stop_reason == "pause_turn":
-                messages = [{"role": "user", "content": user}, {"role": "assistant", "content": resp.content}]
+                messages.append({"role": "assistant", "content": resp.content})
                 continue
             break
         report = "\n".join(texts)
