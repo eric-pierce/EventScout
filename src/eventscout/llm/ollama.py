@@ -7,7 +7,7 @@ import json
 import httpx
 
 from eventscout.config import OllamaConfig
-from eventscout.llm.base import LLM, LLMError
+from eventscout.llm.base import LLM, LLMError, LLMUnavailable
 
 
 class OllamaLLM(LLM):
@@ -34,9 +34,10 @@ class OllamaLLM(LLM):
         try:
             resp = self.client.post("/api/chat", json=body)
         except httpx.HTTPError as exc:
-            raise LLMError(f"Ollama unreachable at {self.cfg.base_url}: {exc}") from exc
+            raise LLMUnavailable(f"Ollama unreachable at {self.cfg.base_url}: {exc}") from exc
         if resp.status_code >= 400:
-            raise LLMError(f"Ollama HTTP {resp.status_code}: {resp.text[:300]}")
+            kind = LLMUnavailable if resp.status_code == 404 or resp.status_code >= 500 else LLMError
+            raise kind(f"Ollama HTTP {resp.status_code}: {resp.text[:300]}")  # 404: the model isn't installed
         data = resp.json()
         self.usage.add(task=task, inp=data.get("prompt_eval_count", 0) or 0, out=data.get("eval_count", 0) or 0)
         if data.get("done_reason") == "length":

@@ -9,11 +9,29 @@ from typing import Any
 import anthropic
 
 from eventscout.config import ClaudeConfig, Home
-from eventscout.llm.base import LLM, LLMError
+from eventscout.llm.base import LLM, LLMError, LLMUnavailable
 
 log = logging.getLogger(__name__)
 
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+def key_hint(key: str | None) -> str:
+    """What's visibly wrong with a rejected key, if anything. Never includes any of the key."""
+    key = key or ""
+    if key[:1] in "\"'" and key:
+        return " It's wrapped in quotes; the secret file should hold only the key."
+    if any(c.isspace() for c in key):
+        return " It has a space or line break in it; the secret file should hold only the key."
+    if key.startswith("ANTHROPIC_API_KEY="):
+        return " It starts with ANTHROPIC_API_KEY=; the secret file should hold only the key."
+    if key.startswith("sk-ant-oat"):
+        return " It's a login token, not an API key; create a key in the Claude Console."
+    if key.startswith("sk-ant-admin"):
+        return " It's an admin key, which can't call models; create a regular API key."
+    if not key.startswith("sk-ant-"):
+        return " It doesn't look like an Anthropic key (those start with sk-ant-)."
+    return " It looks like a key, so it may have been disabled, deleted or cut short; check it in the Claude Console."
 
 
 class ClaudeLLM(LLM):
@@ -27,14 +45,19 @@ class ClaudeLLM(LLM):
         # Credentials resolve from ANTHROPIC_API_KEY (or an `ant auth login` profile).
         self.client = anthropic.Anthropic(max_retries=4)
 
-    @staticmethod
-    def _wrap(exc: Exception) -> LLMError:
+    def _wrap(self, exc: Exception) -> LLMError:
+        if isinstance(exc, anthropic.AuthenticationError):
+            return LLMUnavailable("Anthropic rejected the API key (401 invalid key)." + key_hint(self.client.api_key))
         if isinstance(exc, anthropic.APIStatusError):
-            return LLMError(f"Claude API error {exc.status_code}: {exc.message}")
+            detail = exc.body.get("error", {}).get("message") if isinstance(exc.body, dict) else None
+            message = f"Claude API error {exc.status_code}: {detail or exc.message}"
+            # 402 billing, 403 permission, 404 unknown model, 429 rate limit, 5xx outage; no credit can also be a 400.
+            down = exc.status_code in (402, 403, 404, 429) or exc.status_code >= 500 or "credit balance" in message
+            return (LLMUnavailable if down else LLMError)(message)
         if isinstance(exc, anthropic.APIConnectionError):
-            return LLMError(f"Claude connection error: {exc}")
+            return LLMUnavailable(f"Claude connection error: {exc}")
         if isinstance(exc, TypeError) and "authentication" in str(exc):
-            return LLMError("no Anthropic credentials: set ANTHROPIC_API_KEY")
+            return LLMUnavailable("no Anthropic credentials: set ANTHROPIC_API_KEY")
         return LLMError(f"Claude error: {type(exc).__name__}: {exc}")
 
     def _common(self, effort: str, model: str | None = None) -> dict[str, Any]:

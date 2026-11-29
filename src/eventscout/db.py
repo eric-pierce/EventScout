@@ -411,9 +411,13 @@ class Database:
         with self.conn() as c:
             c.execute(f"UPDATE sources SET {cols} WHERE id = %s", (*values, source_id))
 
-    def record_source_result(self, source_id: int, count: int, error: str | None) -> None:
+    def record_source_result(self, source_id: int, count: int, error: str | None, *, at_fault: bool = True) -> None:
+        """`at_fault=False`: the source couldn't be judged (the LLM was down), so it counts as neither a failure nor a
+        trial run."""
         with self.conn() as c:
-            if error:
+            if error and not at_fault:
+                c.execute("UPDATE sources SET last_run_at = now(), last_error = %s WHERE id = %s", (error[:500], source_id))
+            elif error:
                 c.execute(
                     "UPDATE sources SET last_run_at = now(), last_error = %s, consecutive_failures = consecutive_failures + 1, "
                     "runs = runs + 1, last_event_count = 0 WHERE id = %s",

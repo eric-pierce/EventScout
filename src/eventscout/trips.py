@@ -282,10 +282,12 @@ def build_trip(svc, trip_id: int) -> dict:
         stats["images"] = steps._images(ctx, rl)
         picks = db.upcoming_events(start, end, "status='ok' AND score >= %s", (tcfg.profile.min_score,), trip_id=trip.id)
         stats["picks"] = len(picks)
+        if steps.llm_error:
+            raise TripError(f"the LLM couldn't be used, so this report is incomplete ({steps.llm_error}) Rebuild once it's fixed.")
         rl(f"done: {len(picks)} picks")
     except Exception as exc:  # noqa: BLE001 - record the failure on the trip
         status = "error"
-        rl(f"build failed: {type(exc).__name__}: {exc}", logging.ERROR)
+        rl(f"build failed: {exc}" if isinstance(exc, TripError) else f"build failed: {type(exc).__name__}: {exc}", logging.ERROR)
         log.exception("trip %s failed", trip_id)
     finally:
         fetcher.close()

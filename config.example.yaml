@@ -62,7 +62,7 @@ profile:
 llm:
   provider: claude          # claude | ollama
   claude:
-    model: claude-opus-5-5  # keep this on Opus or Sonnet; finding new sources needs its web search
+    model: claude-opus-5-5  # used for everything not set below, including finding new sources
     # model_extract: claude-haiku-5-5   # cheaper model for reading pages (default: same as model)
     # model_score: claude-sonnet-5-5    # cheaper model for scoring (default: same as model)
     effort_extract: low

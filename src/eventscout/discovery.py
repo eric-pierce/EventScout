@@ -13,7 +13,7 @@ import httpx
 from eventscout.db import Database, domain_of
 from eventscout.detect import Detection, detect_kind, trial_fetch
 from eventscout.http import FetchError
-from eventscout.llm import LLM, LLMError
+from eventscout.llm import LLM, LLMError, LLMUnavailable
 from eventscout.models import RawEvent
 from eventscout.sources import Context
 from eventscout.tasks import DISCOVER_SYSTEM, discovery_brief, pick_candidates
@@ -101,6 +101,8 @@ def find_sources(llm: LLM, ctx: Context, known: set[str], log_lines: list[str], 
         try:
             det = detect_kind(url, ctx.fetcher, ctx)
             events = trial_fetch(det, name, ctx)
+        except LLMUnavailable:
+            raise
         except (FetchError, LLMError, ValueError) as exc:
             rejected += 1
             log_lines.append(f"discovery: rejected {url}: {exc}")

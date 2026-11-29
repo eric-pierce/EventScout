@@ -19,7 +19,7 @@ from eventscout.filtering import hard_filter
 from eventscout.geo import Geo
 from eventscout.http import BlockedError, Fetcher, FetchError
 from eventscout.images import find_image
-from eventscout.llm import LLM, LLMError, llm_model_name, make_llm, usage_delta
+from eventscout.llm import LLM, LLMError, LLMUnavailable, llm_model_name, make_llm, usage_delta
 from eventscout.models import Event, RawEvent, Source
 from eventscout.sources import ADAPTERS, Context
 from eventscout.sources.jsonld import page_urls, parse_jsonld_events
@@ -74,14 +74,23 @@ class PipelineSteps:
             src = src.model_copy(update={"url": resolved})
         return src
 
-    def _fetch_one(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | None, str]:
+    llm_error: str | None = None  # why the LLM couldn't be used in this run
+
+    def _llm_down(self, rl: RunLog, reason: object) -> None:
+        if self.llm_error is None:
+            self.llm_error = str(reason)
+            rl(f"the LLM can't be used: {reason}", logging.ERROR)
+
+    def _fetch_one(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | LLMUnavailable | None, str]:
         """(source, events in the window, error, note on how much of it the LLM had to read)"""
         reads.seen = reads.sent = 0
         src, events, err = self._fetch_source(src, ctx, rl)
+        if isinstance(err, LLMUnavailable):
+            return src, events, err, ""
         note = f" (LLM read {reads.sent} of {reads.seen} page sections)" if reads.seen else ""
         return src, events, err, note
 
-    def _fetch_source(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | None]:
+    def _fetch_source(self, src: Source, ctx: Context, rl: RunLog) -> tuple[Source, list, str | LLMUnavailable | None]:
         try:
             src = self._resolve_auto(src, ctx, rl)
             adapter = ADAPTERS.get(src.kind)
@@ -91,6 +100,8 @@ class PipelineSteps:
             return src, events, None
         except BlockedError as exc:
             return src, [], f"blocked: {exc}"
+        except LLMUnavailable as exc:
+            return src, [], exc
         except (FetchError, LLMError, ValueError, KeyError) as exc:
             return src, [], f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001 - one bad source must not sink the run
@@ -103,7 +114,14 @@ class PipelineSteps:
         pipeline's scope. `record(source, count, error)` receives each result (default: saved on the source row)."""
         if sources is None:
             sources = self.db.list_sources(statuses=("active", "trial"))
-        record = record or (lambda src, count, err: self.db.record_source_result(src.id, count, err))
+        custom, unread = record, {}
+
+        def record(src: Source, count: int, err: str | None, at_fault: bool = True) -> None:
+            if custom:
+                custom(src, count, err)
+            else:
+                self.db.record_source_result(src.id, count, err, at_fault=at_fault)
+
         rl(f"fetching {len(sources)} sources")
         total, new_ids = 0, set()
         failures = 0
@@ -111,6 +129,11 @@ class PipelineSteps:
             futures = [pool.submit(self._fetch_one, s, ctx, rl) for s in sources]
             for fut in as_completed(futures):
                 src, events, err, note = fut.result()
+                if isinstance(err, LLMUnavailable):  # every source would say the same: one line for all of them
+                    unread.setdefault(str(err), []).append(src.name)
+                    failures += 1
+                    record(src, 0, str(err), at_fault=False)
+                    continue
                 if err:
                     failures += 1
                     rl(f"  ✗ {src.name}: {err}", logging.WARNING)
@@ -121,6 +144,10 @@ class PipelineSteps:
                 total += len(events)
                 record(src, len(events), None)
                 rl(f"  ✓ {src.name}: {len(events)} events{note}")
+        for reason, names in unread.items():
+            self._llm_down(rl, reason)
+            rl(f"  ✗ {len(names)} source{'s' if len(names) != 1 else ''} not read, kept as they were: {', '.join(sorted(names))}",
+               logging.WARNING)
         return {"sources": len(sources), "failed": failures, "events_seen": total, "unique_events": len(new_ids)}
 
     # ----------------------------------------------------------------- locate
@@ -204,6 +231,11 @@ class PipelineSteps:
             chunk = reps[i : i + batch]
             try:
                 results = score_events(self.llm, profile, [e for e, _ in chunk], feedback)
+            except LLMUnavailable as exc:
+                errors += 1
+                self._llm_down(rl, exc)
+                rl(f"scoring stopped: {len(reps) - i} listings wait for the next run", logging.WARNING)
+                break
             except LLMError as exc:
                 errors += 1
                 rl(f"scoring batch failed: {exc}", logging.WARNING)
@@ -245,7 +277,7 @@ class PipelineSteps:
         # An event without a page of its own links to the listing it was found on. That page has been read already.
         listings = {u.rstrip("/") for src in self.db.list_sources() for u in page_urls(src)}
         listings |= {src.url.rstrip("/") for src in self._extra_listings()}
-        done = pages_read = 0
+        done = pages_read = waiting = 0
         for url, evs in by_url.items():
             updates: dict[int, dict] = {ev.id: {"enriched": True} for ev in evs}
             try:
@@ -255,6 +287,8 @@ class PipelineSteps:
                     found = parse_jsonld_events(res.text, res.url, ctx.tz)
                     details: dict[int, RawEvent] = {}
                     if not found and res.is_html:
+                        if self.llm_error:
+                            raise LLMUnavailable(self.llm_error)
                         details = read_details(self.llm, self.cfg, evs, html_to_text(res.text, res.url), res.url,
                                                now(self.tz), db=self.db)
                         pages_read += 1
@@ -267,6 +301,10 @@ class PipelineSteps:
                             found, key=lambda f: fuzz.token_set_ratio(f.title.lower(), ev.title.lower()), default=None)
                         if self._fill_gaps(ev, best, fields):
                             done += 1
+            except LLMUnavailable as exc:  # not the page's fault: leave these events for the next run
+                self._llm_down(rl, exc)
+                waiting += len(evs)
+                continue
             except (FetchError, LLMError) as exc:
                 log.info("enrich %s failed: %s", url, exc)
             except Exception as exc:  # noqa: BLE001 - a malformed third-party page must not sink the run
@@ -274,7 +312,8 @@ class PipelineSteps:
             for ev in evs:
                 self.db.update_event(ev.id, **updates[ev.id])
         if cands:
-            rl(f"enriched {done}/{len(cands)} top events from detail pages ({pages_read} pages read by the LLM)")
+            rl(f"enriched {done}/{len(cands)} top events from detail pages ({pages_read} pages read by the LLM)"
+               + (f"; {waiting} wait for the next run" if waiting else ""))
         return {"enriched": done}
 
     def _extra_listings(self) -> list[Source]:
@@ -436,6 +475,7 @@ class Service(PipelineSteps):
         run_id = db.start_run("discover+run" if discover else "run")
         stats: dict = {}
         status = "ok"
+        self.llm_error = None
         t0 = time.monotonic()
         fetcher = Fetcher(cfg.fetch)
         llm_usage_before = None
@@ -451,6 +491,8 @@ class Service(PipelineSteps):
                     stats["discovery"] = discover_sources(db, self.llm, ctx, rl)
                     db.set_kv("last_discovery", now(self.tz).isoformat())
                 except (LLMError, FetchError) as exc:
+                    if isinstance(exc, LLMUnavailable):
+                        self._llm_down(rl, exc)
                     rl(f"discovery failed: {exc}", logging.WARNING)
 
             stats["fetch"] = self._fetch_all(ctx, rl)
@@ -465,6 +507,8 @@ class Service(PipelineSteps):
             if pruned:
                 rl(f"pruned {pruned} old events")
             stats["report"] = build_outputs(self, rl, send_email=send_email)
+            if self.llm_error:
+                status, stats["llm_error"] = "partial", self.llm_error
         except Exception as exc:  # record the failure, then re-raise for the caller/scheduler
             status = "error"
             rl(f"run failed: {type(exc).__name__}: {exc}", logging.ERROR)
@@ -495,7 +539,7 @@ class Service(PipelineSteps):
                     self.db.update_source(src.id, status="active")
                     changes["promoted"] += 1
                     rl(f"source promoted to active: {src.name} ({count} relevant events)")
-                elif src.runs >= self.cfg.discovery.trial_runs:
+                elif src.runs >= self.cfg.discovery.trial_runs and not self.llm_error:  # else: never really judged
                     self.db.update_source(src.id, status="retired")
                     changes["retired"] += 1
                     rl(f"source retired after trial with no relevant events: {src.name}")

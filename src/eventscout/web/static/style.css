@@ -288,7 +288,8 @@ tr.st-disabled, tr.st-retired { opacity: .6; }
 .pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border); }
 .pill.active, .pill.ok { background: var(--good-soft); color: var(--good); border-color: transparent; }
 .pill.trial, .pill.running { background: var(--accent-soft); color: var(--accent-text); border-color: transparent; }
-.pill.error, .pill.aborted { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
+.run-banner { max-width: 1180px; margin: 12px auto 0; }
+.pill.error, .pill.aborted, .pill.partial { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
 
 /* runs */
 details.run { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 8px; }

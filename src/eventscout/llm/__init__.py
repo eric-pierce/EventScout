@@ -1,5 +1,5 @@
 from eventscout.config import Config
-from eventscout.llm.base import LLM, LLMError, Usage, usage_delta
+from eventscout.llm.base import LLM, LLMError, LLMUnavailable, Usage, usage_delta
 
 
 def make_llm(cfg: Config) -> LLM:
@@ -17,4 +17,4 @@ def llm_model_name(cfg: Config) -> str:
     return cfg.llm.ollama.model if cfg.llm.provider == "ollama" else cfg.llm.claude.model
 
 
-__all__ = ["LLM", "LLMError", "Usage", "llm_model_name", "make_llm", "usage_delta"]
+__all__ = ["LLM", "LLMError", "LLMUnavailable", "Usage", "llm_model_name", "make_llm", "usage_delta"]

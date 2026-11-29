@@ -16,6 +16,11 @@ class LLMError(Exception):
     pass
 
 
+class LLMUnavailable(LLMError):
+    """The LLM itself can't be used right now (bad key, no credit, outage, unreachable). It says nothing about the
+    page or source being read, so it must never count against them."""
+
+
 _COUNTERS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "web_searches")
 
 

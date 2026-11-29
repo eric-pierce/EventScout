@@ -27,6 +27,9 @@
       <button class="btn primary" id="run-now" {% if running %}disabled{% endif %}>Run now</button>
     </div>
   </header>
+  {% if last_run and last_run.stats and last_run.stats.llm_error and not running %}
+  <div class="banner warn run-banner"><b>The last run was incomplete.</b> {{ last_run.stats.llm_error }} New events can't be read or scored until it's fixed.</div>
+  {% endif %}
   <main>{% block content %}{% endblock %}</main>
   <script src="/static/app.js?v={{ asset_v() }}"></script>
 </body>

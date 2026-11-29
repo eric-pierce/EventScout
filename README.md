@@ -239,8 +239,11 @@ the LLM had to read. Prices differ by model, and output costs about 5x input.
 - **Finding sources** runs weekly by default (`discovery.schedule`) and is a large share of that day's cost. Sites it
   turns down aren't tried again for 60 days.
 
-`llm.claude.model_extract` and `llm.claude.model_score` use a cheaper model for reading pages and for scoring. Keep
-`llm.claude.model` on Opus or Sonnet: finding sources uses a web search tool that Haiku doesn't have.
+`llm.claude.model_extract` and `llm.claude.model_score` use a cheaper model for reading pages and for scoring only.
+`llm.claude.model` covers everything else, and those two when they aren't set.
+
+If the LLM can't be used (rejected key, no credit, outage), the run is marked **partial** with a banner saying why. Sources,
+new listings and details that needed it are left as they were for the next run; nothing is counted against them.
 
 Other levers: `discovery.schedule`, `search.horizon_days`, `llm.max_scored_per_run`, disabling high-volume sources you don't care
 about (e.g. university calendars), and `profile.exclude_keywords`.

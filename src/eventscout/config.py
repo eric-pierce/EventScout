@@ -99,8 +99,7 @@ class Profile(BaseModel):
 
 class ClaudeConfig(BaseModel):
     model: str = "claude-opus-5-5"
-    # Cheaper models for the high-volume work; unset = use `model`. Keep `model` on Opus or Sonnet: finding new sources
-    # uses a web search tool that Haiku doesn't have.
+    # Cheaper models for the high-volume work; unset = use `model`, which also finds new sources.
     model_extract: str | None = None  # reading pages
     model_score: str | None = None    # scoring events
     effort_extract: str = "low"
